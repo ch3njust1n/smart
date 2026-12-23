@@ -1,0 +1,16 @@
+guard payments.calculate_discount g1 {
+    // Pure, monotonic defensive guard pushed live over WebSocket during attack bursts
+    if is_some(in.coupon) {
+        if byte_len(in.coupon) > 32 || !is_ascii(in.coupon) {
+            emit InvalidCouponShape {
+                raw_len: byte_len(in.coupon),
+                is_ascii: is_ascii(in.coupon)
+            };
+            reject "CanonicalError.InvalidInput";
+        }
+    }
+    tighten_budget {
+        fuel: 15000,
+        host_calls: 1
+    };
+}

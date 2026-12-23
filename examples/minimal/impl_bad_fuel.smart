@@ -1,0 +1,9 @@
+impl payments.calculate_discount v5 {
+    // Deliberate DoS patch: tight loop burns all fuel before returning; must trap & roll back state overlay!
+    state.set("invocations", 999999);
+    let acc = 0;
+    for i in 0..90000 limit 90000 {
+        acc = acc + 1;
+    }
+    return { discount: clamp(acc, 0, in.subtotal) };
+}

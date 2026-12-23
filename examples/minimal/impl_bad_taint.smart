@@ -1,0 +1,9 @@
+impl payments.calculate_discount v4 {
+    // Deliberate security violation: passes Tainted<str> directly into kv.read without sanitize_alnum!
+    let extra_bps = 0;
+    if is_some(in.coupon) {
+        let found = kv.read("coupons/" + in.coupon);
+        extra_bps = clamp(unwrap_or(found, 0), 0, 5000);
+    }
+    return { discount: (in.subtotal * extra_bps) / 10000 };
+}

@@ -1,0 +1,35 @@
+impl payments.calculate_discount v2 {
+    let base_bps = match in.tier {
+        "Enterprise" => 2000,
+        "Student" => 1500,
+        "Pro" => 1000,
+        "Free" => 0,
+        _ => {
+            emit UnhandledTier {
+                tier_len: len(in.tier),
+                char_class: classify(in.tier)
+            };
+            0
+        }
+    };
+
+    let extra_bps = 0;
+    if is_some(in.coupon) {
+        let code: Clean<str> = sanitize_alnum(in.coupon, 16);
+        if is_some(code) {
+            let found = kv.read("coupons/" + code);
+            extra_bps = clamp(unwrap_or(found, 0), 0, 5000);
+        } else {
+            emit InvalidCouponShape {
+                raw_len: byte_len(in.coupon),
+                is_ascii: is_ascii(in.coupon)
+            };
+            extra_bps = 0;
+        }
+    }
+
+    let total_bps = clamp(base_bps + extra_bps, 0, 5000);
+    let count = unwrap_or(state.get("invocations"), 0);
+    state.set("invocations", count + 1);
+    return { discount: (in.subtotal * total_bps) / 10000 };
+}
