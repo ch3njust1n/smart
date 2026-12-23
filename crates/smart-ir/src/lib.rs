@@ -628,6 +628,17 @@ pub fn verify_bundle_static(
             message: "Bundle kind does not match IR program kind".into(),
         });
     }
+    let att = &bundle.attestation;
+    let needs_proof = bundle.kind == PatchKind::Implementation && !envelope.ensures.is_empty();
+    if !att.static_verified
+        || !att.taint_verified
+        || (needs_proof && (!att.smt_proved || att.smt_obligations.is_empty()))
+    {
+        return Err(VerifyError {
+            code: "MISSING_ATTESTATION".into(),
+            message: "Required verification evidence is missing".into(),
+        });
+    }
     let computed_sha = bundle.payload.sha256_hex();
     if bundle.payload_sha256 != computed_sha {
         return Err(VerifyError {

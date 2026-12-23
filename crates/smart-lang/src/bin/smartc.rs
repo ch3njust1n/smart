@@ -70,7 +70,10 @@ fn main() {
                 }));
                 process::exit(1);
             }
-            let smt2 = emit_smt2(&env, &prog).unwrap_or(None);
+            let smt2 = emit_smt2(&env, &prog).unwrap_or_else(|err| {
+                println!("{}", serde_json::json!({"ok": false, "stage": "smt_lowering", "error": err}));
+                process::exit(1);
+            });
             let out = serde_json::json!({
                 "ok": true,
                 "spec_hash": env.spec_hash(),

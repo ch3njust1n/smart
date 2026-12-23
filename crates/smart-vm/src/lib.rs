@@ -8,7 +8,7 @@ use smart_ir::{
     ResourceBudget, SecretRotationBundle, TaggedValue, Taint, UnaryOp, Val,
 };
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 
 pub trait HostCapProvider: Send + Sync {
     fn call(&self, cap_name: &str, args: &[serde_json::Value]) -> Result<serde_json::Value, String>;
@@ -268,6 +268,7 @@ struct ActiveSlot {
     lkg: Option<Arc<IrProgram>>,
     candidate: Option<(Arc<IrProgram>, RolloutMode, u32)>,
     guards: Vec<Arc<IrProgram>>,
+    max_violations: u32,
 }
 
 struct CellEntry {
@@ -278,10 +279,9 @@ struct CellEntry {
     staged_guards: RwLock<BTreeMap<u64, Arc<IrProgram>>>,
     highest_impl_ver: Mutex<u64>,
     highest_guard_ver: Mutex<u64>,
-    committed_state: RwLock<BTreeMap<String, TaggedValue>>,
+    committed_state: RwLock<State>,
     violation_counts: Mutex<HashMap<u64, u32>>,
     divergence_counts: Mutex<HashMap<u64, u32>>,
-    active_max_violations: Mutex<u32>,
 }
 
 fn parse_verifying_key(pubkey_hex: &str) -> Result<VerifyingKey, String> {
@@ -348,9 +348,12 @@ impl SmartRuntime {
     }
 
     pub fn compute_world_hash(&self) -> String {
+        self.hash_cells(&self.cells.read().unwrap())
+    }
+
+    fn hash_cells(&self, cells: &HashMap<String, Arc<CellEntry>>) -> String {
         let kr = self.key_ring.load();
         let sr = self.secret_ring.load();
-        let cells = self.cells.read().unwrap();
         let mut descriptor: BTreeMap<String, serde_json::Value> = BTreeMap::new();
         for (id, cell) in cells.iter() {
             let slot = cell.slot.load();
@@ -493,6 +496,7 @@ impl SmartRuntime {
                 lkg: None,
                 candidate: None,
                 guards: Vec::new(),
+                max_violations: 1,
             }),
             staged_impls: RwLock::new(BTreeMap::new()),
             staged_guards: RwLock::new(BTreeMap::new()),
@@ -501,7 +505,6 @@ impl SmartRuntime {
             committed_state: RwLock::new(BTreeMap::new()),
             violation_counts: Mutex::new(HashMap::new()),
             divergence_counts: Mutex::new(HashMap::new()),
-            active_max_violations: Mutex::new(1),
         });
         let cell_id = entry.envelope.cell_id.clone();
         self.cells.write().unwrap().insert(cell_id, entry);
@@ -599,20 +602,17 @@ impl SmartRuntime {
         self.activate_patch_set(vec![spec]).map(|_| ())
     }
 
-    /// Atomic Multi-Cell Patch Set activation (Axiom 2: coordinated Merkle World-Graph flip!).
+    /// Validate the entire batch and compose one next slot per cell before publishing.
     pub fn activate_patch_set(&self, specs: Vec<ActivateSpec>) -> Result<String, String> {
-        // Phase 1: Validate all targets exist before flipping any slot (all-or-nothing!)
-        let mut prepared: Vec<(Arc<CellEntry>, ActiveSlot, Option<u32>)> = Vec::with_capacity(specs.len());
-        let cells_guard = self.cells.read().unwrap();
+        let cells = self.cells.write().unwrap();
+        let mut prepared = HashMap::new();
         for spec in specs {
-            let cell = cells_guard
+            let cell = cells
                 .get(&spec.cell_id)
-                .cloned()
                 .ok_or_else(|| format!("UNKNOWN_CELL: `{}`", spec.cell_id))?;
-
-            let old = cell.slot.load_full();
-            let mut next = (*old).clone();
-            let mut new_max_v = None;
+            let next = prepared
+                .entry(spec.cell_id)
+                .or_insert_with(|| (*cell.slot.load_full()).clone());
 
             match spec.kind {
                 PatchKind::Implementation => {
@@ -635,7 +635,7 @@ impl SmartRuntime {
                             }
                             next.active = Some(prog);
                             next.candidate = None;
-                            new_max_v = Some(spec.max_contract_violations.max(1));
+                            next.max_violations = spec.max_contract_violations.max(1);
                         }
                         mode => {
                             if next.active.is_none() {
@@ -658,30 +658,20 @@ impl SmartRuntime {
                     }
                 }
             }
-            prepared.push((cell, next, new_max_v));
         }
-        drop(cells_guard);
-
-        // Phase 2: Commit all prepared slots via lock-free atomic swaps
-        for (cell, next, max_v) in prepared {
-            if let Some(mv) = max_v {
-                *cell.active_max_violations.lock().unwrap() = mv;
-            }
-            cell.slot.store(Arc::new(next));
+        for (id, next) in prepared {
+            cells[&id].slot.store(Arc::new(next));
         }
+        let hash = self.hash_cells(&cells);
+        drop(cells);
         self.bump_world_epoch();
-        Ok(self.compute_world_hash())
+        Ok(hash)
     }
 
     pub fn rollback(&self, cell_id: &str, target_version: Option<u64>) -> Result<u64, String> {
-        let cell = self
-            .cells
-            .read()
-            .unwrap()
-            .get(cell_id)
-            .cloned()
+        let cells = self.cells.write().unwrap();
+        let cell = cells.get(cell_id)
             .ok_or_else(|| format!("UNKNOWN_CELL: `{cell_id}`"))?;
-
         let old = cell.slot.load_full();
         let mut next = (*old).clone();
 
@@ -701,6 +691,7 @@ impl SmartRuntime {
         next.active = Some(target);
         next.candidate = None;
         cell.slot.store(Arc::new(next));
+        drop(cells);
         self.bump_world_epoch();
         Ok(ver)
     }
@@ -730,7 +721,7 @@ impl SmartRuntime {
         let tagged_in = build_tagged_input(&cell.envelope, input_json)?;
         let cap = self.cap_provider.read().unwrap().clone();
         let secrets = self.secret_ring.load_full();
-        let committed_snapshot = cell.committed_state.read().unwrap().clone();
+        let mut state = StateTxn::new(&cell.committed_state);
         let wh = self.compute_world_hash();
 
         if let Err(e) = eval_requires(&cell.envelope, &tagged_in) {
@@ -754,7 +745,7 @@ impl SmartRuntime {
             &cell.envelope,
             &prog,
             &tagged_in,
-            &committed_snapshot,
+            &mut state,
             &cell.envelope.budget,
             cap.as_ref(),
             secrets.as_ref(),
@@ -817,26 +808,22 @@ impl SmartRuntime {
         input_json: &serde_json::Value,
         ctx: &InvokeContext,
     ) -> Result<InvokeResult, String> {
-        let cell = self
-            .cells
-            .read()
-            .unwrap()
-            .get(cell_id)
-            .cloned()
-            .ok_or_else(|| format!("UNKNOWN_CELL: `{cell_id}`"))?;
-
-        let slot = cell.slot.load_full();
+        // Pin the slot and its corresponding configuration under the same read lock.
+        let (cell, slot, wh) = {
+            let cells = self.cells.read().unwrap();
+            let cell = cells.get(cell_id)
+                .ok_or_else(|| format!("UNKNOWN_CELL: `{cell_id}`"))?;
+            (cell.clone(), cell.slot.load_full(), self.hash_cells(&cells))
+        };
         let tagged_in = build_tagged_input(&cell.envelope, input_json)?;
         let cap = self.cap_provider.read().unwrap().clone();
         let secrets = self.secret_ring.load_full();
-        let wh = self.compute_world_hash();
 
         // 1. Monotonic guard_chain
         let mut effective_budget = cell.envelope.budget.clone();
         let mut guard_versions = Vec::with_capacity(slot.guards.len());
         let mut all_signals: Vec<EmittedSignal> = Vec::new();
         let mut total_fuel: u64 = 0;
-        let empty_state = BTreeMap::new();
 
         for guard in &slot.guards {
             guard_versions.push(guard.version);
@@ -844,7 +831,6 @@ impl SmartRuntime {
                 &cell.envelope,
                 guard,
                 &tagged_in,
-                &empty_state,
                 &effective_budget,
                 cap.as_ref(),
                 secrets.as_ref(),
@@ -943,7 +929,7 @@ impl SmartRuntime {
             }
         };
 
-        let committed_snapshot = cell.committed_state.read().unwrap().clone();
+        let mut state = StateTxn::new(&cell.committed_state);
 
         // 3. CONTINUOUS N-VARIANT ENSEMBLE EXECUTION + EFFECT ARBITER + S-OSR (Axiom 5!)
         if let Some((
@@ -959,7 +945,7 @@ impl SmartRuntime {
                 &cell.envelope,
                 &active_prog,
                 &tagged_in,
-                &committed_snapshot,
+                &mut state,
                 &effective_budget,
                 cap.as_ref(),
                 secrets.as_ref(),
@@ -969,7 +955,7 @@ impl SmartRuntime {
                 &cell.envelope,
                 cand_prog,
                 &tagged_in,
-                &committed_snapshot,
+                &mut state,
                 &effective_budget,
                 cap.as_ref(),
                 secrets.as_ref(),
@@ -1024,12 +1010,7 @@ impl SmartRuntime {
                             } else {
                                 "authorized_frontier"
                             };
-                            if !cand_done.state_overlay.is_empty() {
-                                let mut committed = cell.committed_state.write().unwrap();
-                                for (k, v) in cand_done.state_overlay {
-                                    committed.insert(k, v);
-                                }
-                            }
+                            state.commit(cand_done.state_overlay)?;
                             for sig in cand_done.signals {
                                 self.push_signal_event(&sig, "GENUINE_DRIFT");
                                 all_signals.push(sig);
@@ -1067,6 +1048,7 @@ impl SmartRuntime {
 
                 // SEMANTIC ON-STACK REPLACEMENT (S-OSR): Discard divergent candidate intents,
                 // commit baseline v_lkg's safe effect & state, and quarantine candidate!
+                state.release();
                 let reason = div_reason.unwrap();
                 let mut quarantined = false;
                 {
@@ -1076,8 +1058,11 @@ impl SmartRuntime {
                     if *c >= (*max_divergences).max(1) {
                         let mut next = (*slot).clone();
                         next.candidate = None;
-                        cell.slot.store(Arc::new(next));
-                        quarantined = true;
+                        let _publication = self.cells.write().unwrap();
+                        if Arc::ptr_eq(&slot, &cell.slot.load_full()) {
+                            cell.slot.store(Arc::new(next));
+                            quarantined = true;
+                        }
                     }
                 }
                 self.events.lock().unwrap().push(KernelEvent::VariantDivergence {
@@ -1093,12 +1078,7 @@ impl SmartRuntime {
                 });
 
                 if eval_ensures(&cell.envelope, &tagged_in, &base_done.output).is_ok() {
-                    if !base_done.state_overlay.is_empty() {
-                        let mut committed = cell.committed_state.write().unwrap();
-                        for (k, v) in base_done.state_overlay {
-                            committed.insert(k, v);
-                        }
-                    }
+                    state.commit(base_done.state_overlay)?;
                     self.append_causal_entry(
                         &wh,
                         cell_id,
@@ -1129,7 +1109,7 @@ impl SmartRuntime {
         // 4. Standard Global / Shadow / Canary / Scoped routing
         let mut primary = active_prog.clone();
         let mut is_candidate = false;
-        let mut max_violations = *cell.active_max_violations.lock().unwrap();
+        let mut max_violations = slot.max_violations;
         let mut shadow_prog: Option<Arc<IrProgram>> = None;
 
         if let Some((cand, mode, cand_max_v)) = &slot.candidate {
@@ -1159,7 +1139,7 @@ impl SmartRuntime {
             &cell.envelope,
             &primary,
             &tagged_in,
-            &committed_snapshot,
+            &mut state,
             &effective_budget,
             cap.as_ref(),
             secrets.as_ref(),
@@ -1171,12 +1151,11 @@ impl SmartRuntime {
                 total_fuel += done.fuel_used;
                 match eval_ensures(&cell.envelope, &tagged_in, &done.output) {
                     Ok(()) => {
-                        if !done.state_overlay.is_empty() {
-                            let mut committed = cell.committed_state.write().unwrap();
-                            for (k, v) in done.state_overlay {
-                                committed.insert(k, v);
-                            }
+                        if shadow_prog.is_some() {
+                            // Retain the pre-commit view for the read-only shadow.
+                            state.snapshot = Some(state.read().clone());
                         }
+                        state.commit(done.state_overlay)?;
                         for sig in done.signals {
                             self.push_signal_event(&sig, "GENUINE_DRIFT");
                             all_signals.push(sig);
@@ -1189,7 +1168,7 @@ impl SmartRuntime {
                                 &cell.envelope,
                                 &sp,
                                 &tagged_in,
-                                &committed_snapshot,
+                                &mut state,
                                 &effective_budget,
                                 cap.as_ref(),
                                 secrets.as_ref(),
@@ -1254,6 +1233,7 @@ impl SmartRuntime {
         };
 
         // 5. Violation / Trap path: overlay & effects NEVER committed! Circuit-break to v_lkg.
+        state.release();
         let (reason, _) = violation_reason.unwrap();
         let mut rolled_back = false;
         let bad_ver = primary.version;
@@ -1262,7 +1242,8 @@ impl SmartRuntime {
             let mut counts = cell.violation_counts.lock().unwrap();
             let c = counts.entry(bad_ver).or_insert(0);
             *c += 1;
-            if *c >= max_violations {
+            let _publication = self.cells.write().unwrap();
+            if *c >= max_violations && Arc::ptr_eq(&slot, &cell.slot.load_full()) {
                 let mut next = (*slot).clone();
                 let revert_to = if is_candidate {
                     next.candidate = None;
@@ -1294,19 +1275,14 @@ impl SmartRuntime {
                     &cell.envelope,
                     lkg,
                     &tagged_in,
-                    &committed_snapshot,
+                    &mut state,
                     &effective_budget,
                     cap.as_ref(),
                     secrets.as_ref(),
                     false,
                 ) {
                     if eval_ensures(&cell.envelope, &tagged_in, &lkg_done.output).is_ok() {
-                        if !lkg_done.state_overlay.is_empty() {
-                            let mut committed = cell.committed_state.write().unwrap();
-                            for (k, v) in lkg_done.state_overlay {
-                                committed.insert(k, v);
-                            }
-                        }
+                        state.commit(lkg_done.state_overlay)?;
                         let out_json = lkg_done.output.to_plain_json();
                         self.append_causal_entry(
                             &wh,
@@ -1558,11 +1534,57 @@ struct ExecTrap {
     signals: Vec<EmittedSignal>,
 }
 
-struct VmState<'a> {
+type State = BTreeMap<String, TaggedValue>;
+
+/// Serialize from the first state read to commit. Never hold the lock across a
+/// host callback or publication. If released, validate the snapshot on commit
+/// instead of replaying the callback or silently overwriting a newer result.
+struct StateTxn<'a> {
+    store: &'a RwLock<State>,
+    guard: Option<RwLockWriteGuard<'a, State>>,
+    snapshot: Option<State>,
+}
+
+impl<'a> StateTxn<'a> {
+    fn new(store: &'a RwLock<State>) -> Self {
+        Self {
+            store,
+            guard: None,
+            snapshot: None,
+        }
+    }
+
+    fn read(&mut self) -> &State {
+        if let Some(snapshot) = &self.snapshot {
+            return snapshot;
+        }
+        self.guard.get_or_insert_with(|| self.store.write().unwrap())
+    }
+
+    fn release(&mut self) {
+        if let Some(guard) = self.guard.take() {
+            self.snapshot = Some(guard.clone());
+        }
+    }
+
+    fn commit(&mut self, overlay: State) -> Result<(), String> {
+        let lock = self.guard.take();
+        if !overlay.is_empty() {
+            let mut current = lock.unwrap_or_else(|| self.store.write().unwrap());
+            if self.snapshot.as_ref().is_some_and(|old| old != &*current) {
+                return Err("STATE_CONFLICT: cell changed during evaluation".into());
+            }
+            current.extend(overlay);
+        }
+        Ok(())
+    }
+}
+
+struct VmState<'a, 'cell> {
     envelope: &'a ContractEnvelope,
     version: u64,
     vars: HashMap<String, TaggedValue>,
-    committed_state: &'a BTreeMap<String, TaggedValue>,
+    state: Option<&'a mut StateTxn<'cell>>,
     state_overlay: BTreeMap<String, TaggedValue>,
     budget: ResourceBudget,
     fuel_used: u64,
@@ -1579,7 +1601,7 @@ struct VmState<'a> {
     return_value: Option<TaggedValue>,
 }
 
-impl<'a> VmState<'a> {
+impl VmState<'_, '_> {
     fn charge_fuel(&mut self, cost: u64) -> Result<(), String> {
         self.fuel_used = self.fuel_used.saturating_add(cost);
         if self.fuel_used > self.budget.fuel {
@@ -1929,16 +1951,18 @@ impl<'a> VmState<'a> {
                     }
                     plain_args.push(v.to_plain_json());
                 }
+                if let Some(state) = &mut self.state {
+                    state.release();
+                }
                 let res = self.cap_provider.call(cap, &plain_args)?;
                 json_to_val(&res, Taint::Clean)
             }
             IrExpr::StateGet(key) => {
                 if let Some(v) = self.state_overlay.get(key) {
                     Ok(v.clone())
-                } else if let Some(v) = self.committed_state.get(key) {
-                    Ok(v.clone())
                 } else {
-                    Ok(TaggedValue::clean(Val::Null))
+                    let value = self.state.as_mut().and_then(|s| s.read().get(key)).cloned();
+                    Ok(value.unwrap_or_else(|| TaggedValue::clean(Val::Null)))
                 }
             }
             IrExpr::MatchExpr {
@@ -2194,14 +2218,13 @@ fn eval_builtin(
 }
 
 fn eval_requires(envelope: &ContractEnvelope, input: &TaggedValue) -> Result<(), String> {
-    let empty_state = BTreeMap::new();
     let empty_secrets = BTreeMap::new();
     let noop = InMemoryCapProvider::new();
     let mut vm = VmState {
         envelope,
         version: 0,
         vars: HashMap::from([("in".to_string(), input.clone())]),
-        committed_state: &empty_state,
+        state: None,
         state_overlay: BTreeMap::new(),
         budget: ResourceBudget {
             fuel: 10_000,
@@ -2235,7 +2258,6 @@ fn eval_ensures(
     input: &TaggedValue,
     output: &TaggedValue,
 ) -> Result<(), String> {
-    let empty_state = BTreeMap::new();
     let empty_secrets = BTreeMap::new();
     let noop = InMemoryCapProvider::new();
     let mut vm = VmState {
@@ -2245,7 +2267,7 @@ fn eval_ensures(
             ("in".to_string(), input.clone()),
             ("out".to_string(), output.clone()),
         ]),
-        committed_state: &empty_state,
+        state: None,
         state_overlay: BTreeMap::new(),
         budget: ResourceBudget {
             fuel: 10_000,
@@ -2278,7 +2300,7 @@ fn execute_program(
     envelope: &ContractEnvelope,
     prog: &IrProgram,
     input: &TaggedValue,
-    committed_state: &BTreeMap<String, TaggedValue>,
+    state: &mut StateTxn<'_>,
     budget: &ResourceBudget,
     cap_provider: &dyn HostCapProvider,
     secret_ring: &BTreeMap<String, SecretSlot>,
@@ -2288,7 +2310,7 @@ fn execute_program(
         envelope,
         version: prog.version,
         vars: HashMap::from([("in".to_string(), input.clone())]),
-        committed_state,
+        state: Some(state),
         state_overlay: BTreeMap::new(),
         budget: budget.clone(),
         fuel_used: 0,
@@ -2336,7 +2358,6 @@ fn execute_guard(
     envelope: &ContractEnvelope,
     guard: &IrProgram,
     input: &TaggedValue,
-    committed_state: &BTreeMap<String, TaggedValue>,
     budget: &ResourceBudget,
     cap_provider: &dyn HostCapProvider,
     secret_ring: &BTreeMap<String, SecretSlot>,
@@ -2345,7 +2366,7 @@ fn execute_guard(
         envelope,
         version: guard.version,
         vars: HashMap::from([("in".to_string(), input.clone())]),
-        committed_state,
+        state: None,
         state_overlay: BTreeMap::new(),
         budget: budget.clone(),
         fuel_used: 0,
@@ -2379,11 +2400,26 @@ fn execute_guard(
 
 
 #[cfg(test)]
-mod max_patch_bytes_tests {
+mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use smart_ir::{Attestation, IrExpr, IrProgram, IrStmt, IsolationTier, PatchKind, ResourceBudget};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn state_change_while_unlocked_rejects_the_stale_overlay() {
+        let store = RwLock::new(State::new());
+        let mut txn = StateTxn::new(&store);
+        assert!(txn.read().is_empty());
+        txn.release();
+        let mut newer = State::new();
+        newer.insert("n".into(), TaggedValue::clean(Val::Int(2)));
+        StateTxn::new(&store).commit(newer.clone()).unwrap();
+
+        let stale = State::from([("n".into(), TaggedValue::clean(Val::Int(1)))]);
+        assert!(txn.commit(stale).unwrap_err().starts_with("STATE_CONFLICT"));
+        assert_eq!(*store.read().unwrap(), newer);
+    }
 
     #[test]
     fn test_max_patch_bytes_enforced() {

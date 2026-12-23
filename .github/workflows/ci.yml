@@ -48,7 +48,9 @@ jobs:
         run: cargo build --release --locked
 
       - name: Run 30-second end-to-end minimal PoC
-        run: python examples/minimal/demo.py
+        run: |
+          python -m unittest discover -s examples/minimal
+          python examples/minimal/demo.py
 
   lean4-proofs:
     name: Lean 4 Machine-Checked Safety Proofs

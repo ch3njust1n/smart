@@ -1,23 +1,9 @@
 #!/usr/bin/env python3
-"""
-SMART Core — 30-Second Minimal Proof of Concept
-===============================================
-Demonstrates the four core invariants with zero frameworks or web servers:
-  1. Static Taint Rejection:   smartc rejects `impl_bad_taint.smart` before execution.
-  2. Z3 SMT Rejection:         Z3 rejects `impl_bad_spec.smart` with a counterexample.
-  3. Live Atomic Hot-Swap:     libsmart.so swaps `v1 -> v2` in-process (zero restart).
-  4. Runtime Safety Controls:  rejects tampered signatures, monotonic replays, oversized
-                               bundles (PATCH_TOO_LARGE), and blocks attacks via guard_v1.
-
-Requirements: built Rust workspace (`cargo build --release` in `crates/`), `z3` in PATH
-(optional—Z3 step runs automatically when `z3` is found), and `pip install cryptography`.
-"""
+"""SMART pricing demo. Requires a release build, cryptography and z3 on PATH."""
 
 import copy
 import ctypes
-import hashlib
 import json
-import shutil
 import subprocess
 import sys
 import time
@@ -33,34 +19,50 @@ SMARTC = ROOT / "crates" / "target" / "release" / "smartc"
 LIBSMART = ROOT / "crates" / "target" / "release" / ("libsmart.dylib" if sys.platform == "darwin" else "libsmart.so")
 
 
-def canonical_json(obj: Any) -> bytes:
-    return json.dumps(obj, separators=(",", ":"), sort_keys=True).encode("utf-8")
+def compile_source(*args):
+    p = subprocess.run([str(SMARTC), *args], capture_output=True, text=True)
+    if p.returncode:
+        raise ValueError((p.stderr or p.stdout).strip())
+    return json.loads(p.stdout)
 
 
-def run_smartc(*args: str) -> subprocess.CompletedProcess:
-    return subprocess.run([str(SMARTC), *args], capture_output=True, text=True)
+def load_envelope(path):
+    return path, compile_source("compile-envelope", path)
 
 
-def check_z3(smt2: str) -> str:
-    z3 = shutil.which("z3") or str(Path.home() / ".local" / "bin" / "z3")
-    if not Path(z3).exists() and not shutil.which("z3"):
-        return "skipped (z3 not in PATH)"
-    p = subprocess.run([z3, "-in", "-T:5"], input=smt2, capture_output=True, text=True)
-    return (p.stdout.strip().splitlines()[0] if p.stdout.strip() else p.stderr.strip())
+def run_z3(query):
+    return subprocess.run(["z3", "-in", "-T:5"], input=query, text=True,
+                          capture_output=True, timeout=6)
 
 
-def sign_bundle(sk: Ed25519PrivateKey, env_ir: Dict[str, Any], spec_hash: str, compiled: Dict[str, Any], parent_ver: int = 0) -> Dict[str, Any]:
+def admit_patch(sk, envelope, patch_path, parent_ver=0):
+    """Compile and verify here so the signer never accepts a caller-supplied verdict."""
+    path, pinned = envelope
+    compiled = compile_source("compile-patch", path, patch_path)
+    if compiled["spec_hash"] != pinned["spec_hash"]:
+        raise ValueError("Envelope changed during admission")
+    env_ir = pinned["envelope"]
     ir_prog = compiled["program"]
-    payload_sha = compiled["payload_sha256"]
+    required = ir_prog["kind"] == "Implementation" and bool(env_ir["ensures"])
+    if required:
+        if not compiled.get("smt2"):
+            raise ValueError("Missing required SMT query")
+        try:
+            result = run_z3(compiled["smt2"])
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError(f"Z3 unavailable or timed out: {exc}") from exc
+        if result.returncode or result.stderr.strip() or result.stdout.strip() != "unsat":
+            raise ValueError(f"Z3 rejected query (exit {result.returncode}): "
+                             f"{result.stdout.strip()} {result.stderr.strip()}")
     att = {
         "verifier_id": "minimal-demo",
         "static_verified": True,
         "taint_verified": True,
-        "smt_proved": True,
-        "smt_obligations": ["ensures"],
-        "unit_tests_passed": 1,
+        "smt_proved": required,
+        "smt_obligations": ["ensures"] if required else [],
+        "unit_tests_passed": 0,
         "property_fuzz_cases": 0,
-        "genuine_replay_pass_rate_bps": 10000,
+        "genuine_replay_pass_rate_bps": 0,
         "adversarial_probes_contained": 0,
         "issued_at_ms": int(time.time() * 1000),
     }
@@ -69,11 +71,11 @@ def sign_bundle(sk: Ed25519PrivateKey, env_ir: Dict[str, Any], spec_hash: str, c
         "cell_id": ir_prog["cell_id"],
         "target_version": ir_prog["version"],
         "parent_version": parent_ver,
-        "spec_hash": spec_hash,
+        "spec_hash": compiled["spec_hash"],
         "kind": ir_prog["kind"],
         "target_kind": "smart-ir-v1",
         "isolation_tier": env_ir["min_tier"],
-        "payload_sha256": payload_sha,
+        "payload_sha256": compiled["payload_sha256"],
         "attestation": att,
     }
     # Match smart-ir's CanonicalSigningView field order
@@ -112,54 +114,33 @@ class MinimalRuntime:
         self.lib.smart_runtime_free(self.h)
 
 
-def compile_and_verify(env_path: Path, patch_path: Path):
-    p = run_smartc("compile-patch", str(env_path), str(patch_path))
-    if p.returncode != 0:
-        return False, "static_check", (p.stderr or p.stdout).strip(), None
-    compiled = json.loads(p.stdout)
-    smt_res = check_z3(compiled["smt2"]) if compiled.get("smt2") else "n/a (guard)"
-    if smt_res not in ("unsat", "n/a (guard)") and not smt_res.startswith("skipped"):
-        return False, "z3_smt", f"Z3 returned `{smt_res}` (postcondition violated!)", None
-    return True, "verified", smt_res, compiled
-
-
 def main() -> None:
     if not SMARTC.exists() or not LIBSMART.exists():
         print("Build the Rust core first: (cd crates && cargo build --release)", file=sys.stderr)
         sys.exit(1)
 
-    env_path = EX_DIR / "envelope.smart"
-    p_env = run_smartc("compile-envelope", str(env_path))
-    assert p_env.returncode == 0, p_env.stderr
-    env_out = json.loads(p_env.stdout)
-    env_ir = env_out["envelope"]
-    spec_hash = env_out["spec_hash"]
+    envelope = load_envelope(EX_DIR / "envelope.smart")
+    env_ir = envelope[1]["envelope"]
     cell = env_ir["cell_id"]
-    print(f"[1] Compiled immutable envelope `{cell}` (spec_hash={spec_hash[:16]}...)")
-
-    # 2. Prove unsafe patches are rejected BEFORE signing or execution
-    ok_taint, stage, msg, _ = compile_and_verify(env_path, EX_DIR / "impl_bad_taint.smart")
-    assert not ok_taint, "Expected taint leak rejection"
-    print(f"[2] Rejected unsafe taint patch (`impl_bad_taint.smart`) at {stage}: {msg.splitlines()[0]}")
-
-    ok_spec, stage, msg, _ = compile_and_verify(env_path, EX_DIR / "impl_bad_spec.smart")
-    if not ok_spec:
-        print(f"[3] Rejected unsafe spec patch  (`impl_bad_spec.smart`)  at {stage}: {msg}")
-    else:
-        print(f"[3] Skipped Z3 check (`{msg}`) — install `z3` to verify postconditions.")
-
-    # 3. Compile, Z3-prove, and Ed25519-sign v1, v2, and guard_v1
-    ok1, _, z1, ir_v1 = compile_and_verify(env_path, EX_DIR / "impl_v1.smart")
-    ok2, _, z2, ir_v2 = compile_and_verify(env_path, EX_DIR / "impl_v2.smart")
-    okg, _, zg, ir_g1 = compile_and_verify(env_path, EX_DIR / "guard_v1.smart")
-    assert ok1 and ok2 and okg
-    print(f"[4] Verified valid cells: v1 (Z3={z1}), v2 (Z3={z2}), guard g1 ({zg})")
+    print(f"[1] Compiled envelope `{cell}`")
 
     sk = Ed25519PrivateKey.generate()
     pub_hex = sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
-    b_v1 = sign_bundle(sk, env_ir, spec_hash, ir_v1, parent_ver=0)
-    b_v2 = sign_bundle(sk, env_ir, spec_hash, ir_v2, parent_ver=1)
-    b_g1 = sign_bundle(sk, env_ir, spec_hash, ir_g1, parent_ver=0)
+    for step, name, reason in [(2, "taint", "TAINTED_CAPABILITY_ARG"),
+                               (3, "spec", "Z3 rejected query (exit 0): sat")]:
+        try:
+            admit_patch(sk, envelope, EX_DIR / f"impl_bad_{name}.smart")
+        except ValueError as exc:
+            if reason not in str(exc):
+                raise
+            print(f"[{step}] Rejected invalid {name} fixture ({reason})")
+        else:
+            raise RuntimeError(f"Accepted invalid {name} fixture")
+
+    b_v1 = admit_patch(sk, envelope, EX_DIR / "impl_v1.smart")
+    b_v2 = admit_patch(sk, envelope, EX_DIR / "impl_v2.smart", parent_ver=1)
+    b_g1 = admit_patch(sk, envelope, EX_DIR / "guard_v1.smart")
+    print("[4] Z3 proved v1 and v2 queries unsat. Guard g1 passed static checks.")
 
     # 4. Run live embedded Rust VM via C ABI (`libsmart.so`)
     rt = MinimalRuntime(pub_hex)
@@ -204,4 +185,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if not __debug__:
+        sys.exit("The demo requires Python assertions. Run without -O.")
+    try:
+        main()
+    except ValueError as exc:
+        sys.exit(str(exc))

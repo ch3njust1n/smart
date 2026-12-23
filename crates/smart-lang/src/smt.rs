@@ -58,10 +58,7 @@ pub fn emit_smt2(envelope: &ContractEnvelope, program: &IrProgram) -> Result<Opt
         out.push_str(&d);
     }
 
-    let ret_map = match return_fields {
-        Some(m) => m,
-        None => return Ok(None),
-    };
+    let ret_map = return_fields.ok_or("Missing SMT return expression")?;
 
     for (fname, fexpr) in &ret_map {
         let ty = envelope
@@ -93,7 +90,6 @@ pub fn emit_smt2(envelope: &ContractEnvelope, program: &IrProgram) -> Result<Opt
     };
     out.push_str(&format!("(assert (not {conj}))\n"));
     out.push_str("(check-sat)\n");
-    out.push_str("(get-model)\n");
     Ok(Some(out))
 }
 
@@ -259,33 +255,24 @@ fn exec_stmts_smt(
                     }
                 }
             }
-            IrStmt::ForLimit { .. } => {
-                *ret_cond = None;
-                *return_fields = None;
-                return Ok(());
-            }
+            IrStmt::ForLimit { .. } => return Err("Loops are outside the SMT fragment".into()),
             IrStmt::StateSet { .. }
             | IrStmt::EmitSignal { .. }
             | IrStmt::EmitEffect { .. }
             | IrStmt::TightenBudget { .. }
             | IrStmt::Reject { .. } => {}
             IrStmt::Return(expr) => {
-                if let IrExpr::Record(map) = expr {
-                    let mut out = BTreeMap::new();
-                    for (k, e) in map {
-                        match lower_expr(e, env, var_types, envelope, decls, fresh) {
-                            Ok(s) => {
-                                out.insert(k.clone(), s);
-                            }
-                            Err(_) => {
-                                *ret_cond = None;
-                                *return_fields = None;
-                                return Ok(());
-                            }
-                        }
-                    }
-                    merge_into_block_return(ret_cond, return_fields, "true".to_string(), out);
+                let IrExpr::Record(map) = expr else {
+                    return Err("SMT requires a record return".into());
+                };
+                if map.keys().ne(envelope.output_fields.keys()) {
+                    return Err("Return fields differ from the envelope".into());
                 }
+                let mut out = BTreeMap::new();
+                for (k, e) in map {
+                    out.insert(k.clone(), lower_expr(e, env, var_types, envelope, decls, fresh)?);
+                }
+                merge_into_block_return(ret_cond, return_fields, "true".to_string(), out);
             }
         }
     }
@@ -549,6 +536,12 @@ fn lower_expr(
             arms,
             default,
         } => {
+            // Signal emission does not change the returned value. Other statements can.
+            let bodies = arms.iter().map(|(_, body, _)| body)
+                .chain(default.iter().map(|(body, _)| body));
+            if bodies.flatten().any(|stmt| !matches!(stmt, IrStmt::EmitSignal { .. })) {
+                return Err("Unsupported statements in SMT match arm".into());
+            }
             let sv = lower_expr(scrutinee, env, var_types, envelope, decls, fresh)?;
             let mut acc = if let Some((_stmts, def_expr)) = default {
                 lower_expr(def_expr, env, var_types, envelope, decls, fresh)?

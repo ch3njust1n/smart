@@ -16,6 +16,8 @@ fn sign_bundle(
     prog: IrProgram,
     parent_version: u64,
 ) -> PatchBundle {
+    // These are VM fixtures. The real signer is exercised by test_admission.py.
+    let proof_required = prog.kind == PatchKind::Implementation && !env.ensures.is_empty();
     let payload_sha = prog.sha256_hex();
     let mut bundle = PatchBundle {
         bundle_version: 1,
@@ -32,12 +34,12 @@ fn sign_bundle(
             verifier_id: "test-verifier".into(),
             static_verified: true,
             taint_verified: true,
-            smt_proved: true,
-            smt_obligations: vec!["out.discount >= 0 && out.discount <= in.subtotal".into()],
-            unit_tests_passed: 10,
-            property_fuzz_cases: 100,
-            genuine_replay_pass_rate_bps: 10000,
-            adversarial_probes_contained: 50,
+            smt_proved: proof_required,
+            smt_obligations: if proof_required { vec!["ensures".into()] } else { vec![] },
+            unit_tests_passed: 0,
+            property_fuzz_cases: 0,
+            genuine_replay_pass_rate_bps: 0,
+            adversarial_probes_contained: 0,
             issued_at_ms: 1797895000000,
         },
         key_id: String::new(),
@@ -229,4 +231,101 @@ fn test_signature_tamper_hotswap_shadow_guard_and_rollback() {
         .unwrap();
     assert_eq!(post_invocations, pre_invocations + 1);
     assert_eq!(rt.cell_statuses()[&env.cell_id].active_version, 2);
+}
+
+fn activation(cell: &str, kind: PatchKind, version: u64) -> ActivateSpec {
+    ActivateSpec {
+        cell_id: cell.into(),
+        kind,
+        version,
+        mode: RolloutMode::Global,
+        max_contract_violations: 1,
+    }
+}
+
+fn fixture() -> (SmartRuntime, String) {
+    let sk = SigningKey::from_bytes(&[42u8; 32]);
+    let rt = SmartRuntime::new(&hex::encode(sk.verifying_key().to_bytes())).unwrap();
+    let env = parse_envelope(&load_poc_file("envelope.smart")).unwrap();
+    rt.register_envelope(env.clone()).unwrap();
+    for file in ["impl_v1.smart", "impl_v2.smart", "guard_v1.smart"] {
+        let prog = parse_program(&load_poc_file(file)).unwrap();
+        rt.stage_patch(sign_bundle(&sk, &env, prog, 0)).unwrap();
+    }
+    rt.activate_patch(activation(&env.cell_id, PatchKind::Implementation, 1)).unwrap();
+    (rt, env.cell_id)
+}
+
+#[test]
+fn batch_composes_one_cell_in_either_order_and_rejects_partial_updates() {
+    for reverse in [false, true] {
+        let (rt, id) = fixture();
+        let update = activation(&id, PatchKind::Implementation, 2);
+        let guard = activation(&id, PatchKind::DefensiveGuard, 1);
+        let before = rt.compute_world_hash();
+        let invalid = activation(&id, PatchKind::DefensiveGuard, 99);
+        assert!(rt.activate_patch_set(vec![update.clone(), invalid]).is_err());
+        assert_eq!(rt.compute_world_hash(), before);
+
+        let mut batch = vec![update, guard];
+        if reverse {
+            batch.reverse();
+        }
+        let published = rt.activate_patch_set(batch).unwrap();
+        assert_eq!(published, rt.compute_world_hash());
+        let status = &rt.cell_statuses()[&id];
+        assert_eq!(status.active_version, 2);
+        assert_eq!(status.lkg_version, 1);
+        assert_eq!(status.guard_versions, vec![1]);
+    }
+}
+
+#[test]
+fn concurrent_increments_are_not_lost() {
+    use std::sync::Barrier;
+
+    struct Coupon(Barrier);
+    impl smart_vm::HostCapProvider for Coupon {
+        fn call(&self, _: &str, _: &[serde_json::Value]) -> Result<serde_json::Value, String> {
+            self.0.wait();
+            Ok(json!(1000))
+        }
+    }
+
+    let (rt, id) = fixture();
+    rt.activate_patch(activation(&id, PatchKind::Implementation, 2)).unwrap();
+    rt.set_cap_provider(Arc::new(Coupon(Barrier::new(2))));
+    thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let input = json!({"subtotal": 10000, "tier": "Student", "coupon": "SAVE10"});
+                let r = rt.invoke(&id, &input, &InvokeContext::default()).unwrap();
+                assert_eq!(r.status, "ok");
+                assert_eq!(r.output.unwrap()["discount"], 2500);
+            });
+        }
+    });
+    assert_eq!(rt.cell_statuses()[&id].committed_state["invocations"], 2);
+}
+
+#[test]
+fn required_proof_must_be_attested_even_with_a_valid_signature() {
+    let sk = SigningKey::from_bytes(&[42u8; 32]);
+    let rt = SmartRuntime::new(&hex::encode(sk.verifying_key().to_bytes())).unwrap();
+    let env = parse_envelope(&load_poc_file("envelope.smart")).unwrap();
+    rt.register_envelope(env.clone()).unwrap();
+    let prog = parse_program(&load_poc_file("impl_v1.smart")).unwrap();
+    let valid = sign_bundle(&sk, &env, prog, 0);
+    for missing in ["static", "taint", "proof", "obligations"] {
+        let mut bundle = valid.clone();
+        match missing {
+            "static" => bundle.attestation.static_verified = false,
+            "taint" => bundle.attestation.taint_verified = false,
+            "proof" => bundle.attestation.smt_proved = false,
+            _ => bundle.attestation.smt_obligations.clear(),
+        }
+        bundle.signature_hex = hex::encode(sk.sign(&bundle.signing_bytes()).to_bytes());
+        assert!(rt.stage_patch(bundle).unwrap_err().contains("MISSING_ATTESTATION"));
+    }
+    rt.stage_patch(valid).unwrap();
 }

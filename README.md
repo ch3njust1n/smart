@@ -10,9 +10,9 @@ This branch (`smart-core`) strips the project down to the **bare-bones foundatio
 
 ## Core Idea (3 Primitives)
 
-1. **Immutable Contract Envelope (`envelope`):** Human-authored boundary declaring input/output types, `Tainted<T>` vs `Clean<T>` origins, allowed host capabilities, resource budgets (`fuel`, `mem`, `host_calls`, `max_patch_bytes`), SMT `requires`/`ensures` invariants, and a literal `fallback`. Never mutated at runtime.
-2. **Fail-Closed Compiler & Verifier (`smartc` + Z3):** Compiles small mutable cells (`impl` or pure monotonic `guard`) into portable SMART-IR bytecode. Enforces static taint, capability, and guard-purity checks, and emits SMT-LIB2 obligations checked by Z3 before signing with Ed25519.
-3. **Embedded RCU Kernel (`smart-vm` + `libsmart.so`):** Executes verified SMART-IR inside a fuel-metered Rust VM behind a thin C ABI (`crates/smart-cabi/include/smart.h`). Host binaries stay 100% immutable (`W^X` code pages and host GC heaps are never touched); live updates flip an atomic RCU pointer in microseconds.
+1. **Contract.** A host registers an envelope describing inputs, outputs, allowed operations, budgets, preconditions, postconditions and a fallback.
+2. **Admission.** `smartc` checks the IR and emits a query for implementations with postconditions. The demo signer requires a clean Z3 `unsat` result before signing those implementations. Guards and contracts without postconditions carry no proof claim. The VM checks the signed attestation and reruns static checks. It trusts the signer to run Z3.
+3. **Execution.** Invocations pin one version and its guards. A batch is validated and composed under the registry write lock before any publication. State access is serialized per cell from the first read. If a host callback interrupts the transaction and committed state changes, a stale write returns `STATE_CONFLICT` without replaying the callback.
 
 ---
 
@@ -38,8 +38,9 @@ This branch (`smart-core`) strips the project down to the **bare-bones foundatio
 # 2. Build `smartc` and `libsmart.so`
 (cd crates && cargo build --release)
 
-# 3. Run the minimal end-to-end PoC (requires `pip install cryptography`; `z3` optional for SMT check)
+# 3. Run the minimal end-to-end PoC (requires `pip install cryptography` and `z3` on PATH)
 python3 examples/minimal/demo.py
+python3 -m unittest discover -s examples/minimal
 ```
 
 Optional formal verification checks:
