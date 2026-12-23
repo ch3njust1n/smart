@@ -1,0 +1,31 @@
+envelope payments.calculate_discount {
+    in {
+        subtotal: i64,
+        tier: str,
+        coupon: Tainted<str>?
+    }
+    out {
+        discount: i64
+    }
+    caps {
+        kv.read("coupons/")
+    }
+    budget {
+        fuel: 50000,
+        mem: 65536,
+        host_calls: 2
+    }
+    min_tier Tier0
+
+    requires in.subtotal >= 0 && in.subtotal <= 10000000
+    ensures out.discount >= 0 && out.discount <= in.subtotal
+
+    signals {
+        UnhandledTier { tier_len: Clean<i64>, char_class: Clean<str> }
+        InvalidCouponShape { raw_len: Clean<i64>, is_ascii: Clean<bool> }
+    }
+
+    fallback {
+        discount: 0
+    }
+}

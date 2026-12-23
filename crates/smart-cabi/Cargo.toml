@@ -1,0 +1,15 @@
+[package]
+name = "smart-cabi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "smart"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+smart-ir = { path = "../smart-ir" }
+smart-vm = { path = "../smart-vm" }
+serde.workspace = true
+serde_json.workspace = true

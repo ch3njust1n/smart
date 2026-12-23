@@ -1,0 +1,6 @@
+impl payments.calculate_discount v3 {
+    // Deliberate bug: forgets to clamp / adds flat bonus exceeding subtotal for small orders!
+    let count = unwrap_or(state.get("invocations"), 0);
+    state.set("invocations", count + 1);
+    return { discount: in.subtotal + 500 };
+}

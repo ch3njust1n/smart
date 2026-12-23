@@ -1,0 +1,111 @@
+name: SMART Core CI
+
+# Runs strictly on merges/pushes to main (not on pull requests)
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  rust-and-poc:
+    name: Rust Kernel Tests, Build & Minimal PoC
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates
+
+      - name: Install Z3 SMT solver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends z3
+          z3 --version
+
+      - name: Set up Python 3.12 & cryptography
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PoC Python dependency
+        run: python -m pip install --upgrade pip cryptography
+
+      - name: Run Rust workspace unit & kernel tests
+        working-directory: crates
+        run: cargo test --locked
+
+      - name: Build release smartc compiler & libsmart.so C ABI
+        working-directory: crates
+        run: cargo build --release --locked
+
+      - name: Run 30-second end-to-end minimal PoC
+        run: python examples/minimal/demo.py
+
+  lean4-proofs:
+    name: Lean 4 Machine-Checked Safety Proofs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Lean 4 (elan stable)
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain stable
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Verify 7/7 Lean 4 theorems with zero sorryAx
+        working-directory: proofs
+        run: |
+          lean --version
+          OUT="$(lean SmartSafety.lean 2>&1)"
+          echo "$OUT"
+          if echo "$OUT" | grep -q "sorryAx"; then
+            echo "ERROR: Proof depends on sorryAx!" >&2
+            exit 1
+          fi
+
+  tlaplus-model-check:
+    name: TLA+ TLC Exhaustive Safety & Falsifiability
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Download official TLA+ TLC (v1.8.0)
+        run: |
+          curl -sSL -o /tmp/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+
+      - name: Run exhaustive positive safety model check
+        working-directory: proofs
+        run: |
+          java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
+            -workers auto -deadlock -metadir /tmp/tlc_pos \
+            -config SmartLiveSwap.cfg SmartLiveSwap.tla
+
+      - name: Run negative falsifiability check (must catch tornReads violation)
+        working-directory: proofs
+        run: |
+          NEG_OUT="$(java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
+            -workers 1 -deadlock -metadir /tmp/tlc_neg \
+            -config SmartLiveSwap_Falsify.cfg SmartLiveSwap_Falsify.tla 2>&1 || true)"
+          echo "$NEG_OUT" | tail -n 25
+          if ! echo "$NEG_OUT" | grep -q "Invariant ZeroDropsTornReadsReplays is violated"; then
+            echo "ERROR: Falsifiability counterexample was not triggered!" >&2
+            exit 1
+          fi
+          echo "FALSIFIABILITY CHECK PASSED."
