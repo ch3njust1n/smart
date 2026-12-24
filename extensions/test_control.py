@@ -169,3 +169,43 @@ class ControlTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Replay regression"):
                 admit(key, env, paths[0], paths[1], preserve=[c], improve=[c])
             key.sign.assert_not_called()
+
+    def test_adapt_stdio_protocol_with_external_provider(self):
+        import json
+        import subprocess
+        import sys
+
+        root = EX.parents[1]
+        proc = subprocess.Popen(
+            [sys.executable, str(root / "extensions" / "adapt.py"), "--stdio"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            cwd=str(root),
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        notices = []
+        final = None
+        proposals = [
+            (EX / "impl_bad_spec.smart").read_text(),
+            (EX / "impl_v2.smart").read_text(),
+        ]
+        try:
+            for line in proc.stdout:
+                msg = json.loads(line)
+                if "verdict" in msg:
+                    final = msg
+                    break
+                notices.append(msg)
+                proc.stdin.write(json.dumps(proposals.pop(0)) + "\n")
+                proc.stdin.flush()
+        finally:
+            proc.stdin.close()
+            proc.stdout.close()
+            rc = proc.wait(timeout=30)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(notices), 2)
+        self.assertEqual(notices[0]["signal"], "UnhandledTier")
+        self.assertEqual(notices[1]["feedback"], "verification")
+        self.assertIsNotNone(final)
+        self.assertEqual((final["attempts"], final["version"], final["verdict"]), (2, 2, "authorized_frontier"))

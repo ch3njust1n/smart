@@ -54,3 +54,36 @@ echo "$D/run"
 ```
 
 The adapter omits two copies of the reference (13, 14), two out-of-bounds initializers (33, 38), incomplete command lines and invalid layer indices. It checks each retained manual port against C, and the C outputs against the archived fault labels. The coverage and random suites use their surviving inputs. Live cases retain one row per distinct failing input within each variant. I means implementation and G means guard. The final script exercises replay controls and turns each decision into an in-memory intent. This is a software testing fixture only.
+
+## Live LLM proposer bridge (`--stdio`)
+
+To connect an actual cloud (Gemini) or local (Ollama) model to `adapt.py --stdio`:
+
+```sh
+# Local Ollama (requires Ollama serving on 127.0.0.1:11434)
+python extensions/llm_provider.py --provider ollama --model qwen3.8:latest --think off
+
+# Cloud Gemini (requires GEMINI_API_KEY and `pip install google-genai`)
+python extensions/llm_provider.py --provider gemini --model gemini-helium --thinking minimal
+```
+
+## Pricing grid, local latency, and real-LLM TCAS evaluation
+
+```sh
+# 1,624-case pricing grid (v1: 1,229, v2: 1,624, zero: 248), in-flight overlap, and 8-worker counter
+python extensions/bench/pricing.py
+
+# 15-block x 200-call (3,000 samples each) local latency study + 15 admission timings
+python extensions/bench/timing.py /tmp/smart-timing.csv
+
+# Audit the saved 222-trial real-LLM TCAS dataset offline (no API keys or GPU required)
+python extensions/bench/run_tcas_llm_eval.py --audit extensions/bench/tcas_llm_results.json
+
+# Rerun all 37 Siemens TCAS faults against live Gemini and/or local Ollama models
+python extensions/bench/run_tcas_llm_eval.py \
+  --configs gemini:gemini-helium:minimal,ollama:qwen3.8:latest:off,ollama:qwen2.5:7b:none \
+  --regimes exact,partial --workers 6 --out /tmp/tcas_llm_results.json
+
+# Regenerate the vector repair figure from the saved JSON (requires matplotlib & numpy)
+python extensions/bench/gen_tcas_llm_fig.py extensions/bench/tcas_llm_results.json /tmp/fig_tcas_llm_repair.pdf
+```

@@ -47,10 +47,14 @@ jobs:
         working-directory: crates
         run: cargo build --release --locked
 
-      - name: Run 30-second end-to-end minimal PoC
+      - name: Run minimal PoC, extension suite, pricing grid, and TCAS LLM audit
         run: |
-          python -m unittest discover -s examples/minimal
+          python -m unittest discover -s examples/minimal -v
           python examples/minimal/demo.py
+          python -m unittest discover -s extensions -v
+          python extensions/adapt.py
+          python extensions/bench/pricing.py
+          python extensions/bench/run_tcas_llm_eval.py --audit extensions/bench/tcas_llm_results.json
 
   lean4-proofs:
     name: Lean 4 Machine-Checked Safety Proofs
