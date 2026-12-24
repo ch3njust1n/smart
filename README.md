@@ -57,4 +57,6 @@ lean proofs/SmartSafety.lean
 - **Model-to-code gap:** `proofs/SmartSafety.lean` verifies the formal SMART-IR operational semantics, not an extracted Rust binary (`Kani`/`Verus` verification of the Rust TCB is an open extension).
 - **Intentionally left out of `smart-core`:** LLM prompting/control loops, network/WebSocket patch distribution, multi-node rollout coordination, and host-specific SDK wrappers—left cleanly decoupled for researchers to design and compare.
 
-*(Full experimental benchmarks, 8-language conformance harnesses, chaos suites, and earlier prototypes remain preserved on branch `feat/websocket-adaptive-runtime` / tag `v0.2.0-verified`.)*
+## Optional extensions
+
+[Replay and utility checks, a signal-driven proposal loop, a WebAssembly build, eight host clients, a two-slot supervisor and the TCAS benchmark](extensions/README.md) live outside the Rust workspace. They use the existing runtime API. Building the four core crates requires none of these extensions.

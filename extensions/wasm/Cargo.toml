@@ -1,0 +1,24 @@
+[package]
+name = "smart-kernel"
+version = "0.2.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+smart-cabi = { path = "../../crates/smart-cabi" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+
+[dev-dependencies]
+smart-vm = { path = "../../crates/smart-vm" }
+serde_json = "1"
+
+[[example]]
+name = "rust-host"
+path = "../hosts/host.rs"

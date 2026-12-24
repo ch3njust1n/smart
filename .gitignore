@@ -5,3 +5,4 @@ __pycache__/
 .env
 proofs/states/
 proofs/*_TTrace_*
+extensions/wasm/target/
